@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#20262e">
+<title>Logistics Empire v0.2a</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  * { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
+  html, body { height: 100%; overflow: hidden; background: #20262e; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #app { max-width: 520px; margin: 0 auto; height: 100dvh; display: flex; flex-direction: column; }
+
+  /* Верхняя панель */
+  #topbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: calc(env(safe-area-inset-top, 0px) + 10px) 12px 8px;
+    background: #2b3a4a; color: #fff;
+  }
+  #balance { font-size: 22px; font-weight: 800; color: #7be3b0; min-width: 90px; }
+  #stats { display: flex; flex-direction: column; line-height: 1.25; }
+  #stats .s1 { font-size: 12px; color: #c6d2dd; }
+  #stats .s2 { font-size: 12px; color: #9fb3c8; }
+  #resetBtn {
+    margin-left: auto; font-size: 11px; color: #7b8a99;
+    background: none; border: 1px solid #44566a; border-radius: 8px; padding: 5px 9px;
+  }
+  #resetBtn.armed { color: #e34f4f; border-color: #e34f4f; }
+
+  /* Сцена */
+  #stage { flex: 1; position: relative; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+  /* Карточки станций */
+  #cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 8px 10px calc(env(safe-area-inset-bottom, 0px) + 10px); background: #2b3a4a; }
+  .card { background: #35485c; border-radius: 12px; padding: 8px 10px; color: #fff; }
+  .card.closed { opacity: 0.85; }
+  .card .nm { font-size: 13px; font-weight: 700; display: flex; justify-content: space-between; }
+  .card .inf { font-size: 11px; color: #9fb3c8; margin: 3px 0 6px; }
+  .card button {
+    width: 100%; border: none; border-radius: 9px; padding: 8px 0;
+    font-size: 13px; font-weight: 700; background: #35c28e; color: #10331f;
+  }
+  .card button:disabled { background: #4a5a6a; color: #8a97a5; }
+  .card .q { color: #f5c531; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="topbar">
+    <div id="balance">$0</div>
+    <div id="stats">
+      <span class="s1" id="stDelivered">Доставлено: 0</span>
+      <span class="s2" id="stRate">0 пос/с · тап ×3</span>
+    </div>
+    <button id="resetBtn">Сброс</button>
+  </div>
+  <div id="stage"><canvas id="cv"></canvas></div>
+  <div id="cards"></div>
+</div>
+<script>
+"use strict";
+
+/* ================= CONFIG ================= */
+const CONFIG = {
+  payPerPackage: 1,          // $ за посылку на выходе цепочки
+  demandBase: 1.5,           // пос/с приток на старте
+  demandPerStation: 0.5,     // +пос/с за каждую открытую станцию
+  tickMs: 250,               // тик симуляции
+  tapSaveBatchMs: 5000,      // пакетное сохранение тапов
+  stations: [
+    { name: "Приём",       openCost: 0,    upBase: 25 },
+    { name: "Сортировка",  openCost: 150,  upBase: 40 },
+    { name: "Погрузка",    openCost: 400,  upBase: 60 },
+    { name: "Доставка",    openCost: 1000, upBase: 80 },
+  ],
+  upGrowth: 1.5,             // рост цены улучшения
+  tapPushDefault: 3,         // сколько посылок проталкивает тап (миграция: scannerLevel+1)
+  helperCost: 200,
+  helperRate: 1,             // пос/с авто-подталкивание bottleneck
+  beltSpeed: 260,            // px/s визуальная скорость коробок (координаты фона)
+  queueSlotsMax: 5,          // видимых коробок в очереди
+};
+const ST = CONFIG.stations.length; // 4
+
+function upCost(i, level) { return Math.round(CONFIG.stations[i].upBase * Math.pow(CONFIG.upGrowth, level - 1)); }
+function demand(openCount) { return CONFIG.demandBase + CONFIG.demandPerStation * openCount; }
+
+/* ================= SAVE v2 ================= */
+const KEY = "le-save-v2";
+function defaultState() {
+  return {
+    version: 2, balance: 0,
+    stationOpen: [true, false, false, false],
+    stationLevels: [1, 1, 1, 1],
+    queues: [0, 0, 0, 0],
+    genAcc: 0, staAcc: [0, 0, 0, 0], helperAcc: 0,
+    tapPower: CONFIG.tapPushDefault, helperOwned: false,
+    deliveredTotal: 0, manualTaps: 0, manualPushed: 0, autoPushed: 0, totalEarned: 0,
+    lastSaved: Date.now(),
+  };
+}
+function migrateV1(s1) {
+  const s = defaultState();
+  s.balance = s1.balance || 0;
+  s.totalEarned = s1.totalEarned || 0;
+  s.stationLevels[0] = Math.max(1, s1.scannerLevel + 1 || 1);
+  s.tapPower = Math.max(1, s1.scannerLevel + 1 || CONFIG.tapPushDefault);
+  s.helperOwned = !!s1.employeeOwned;
+  s.deliveredTotal = (s1.manualProcessed || 0) + (s1.autoProcessed || 0);
+  return s;
+}
+function loadState() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (raw) {
+      const s = JSON.parse(raw);
+      if (s && s.version === 2 && Array.isArray(s.queues) && s.queues.length === ST) return s;
+    }
+    const old = localStorage.getItem("le-save-v1");
+    if (old) { const s1 = JSON.parse(old); if (s1 && s1.version === 1) return migrateV1(s1); }
+  } catch (e) { /* битый сейв — старт с нуля */ }
+  return defaultState();
+}
+let S = loadState();
+function saveState() { S.lastSaved = Date.now(); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+
+/* ================= ВИЗУАЛЫ ================= */
+const PATH = [[195,398],[262,454],[330,510],[400,569],[470,627],[540,685],[600,735],[645,773]];
+const ST_D = [210, 380, 520, 615];           // позиции станций на ленте (очередь растёт назад)
+const ANCHOR = [                            // спрайты станций (cx, bottomY, w)
+  { x: 500, y: 525, w: 265 },
+  { x: 378, y: 852, w: 265 },
+  { x: 722, y: 664, w: 205 },
+  { x: 430, y: 1008, w: 195 },
+];
+const SPRBOX = { machine: {x:53,y:76,w:934,h:782}, machineOff: {x:49,y:102,w:942,h:785}, worker: {x:297,y:44,w:442,h:942} };
+
+const FILES = { bg: "assets/bg.jpg", machine: "assets/machine.png", machineOff: "assets/machine_off.png", worker: "assets/worker.png", box: "assets/box.png" };
+const IMG = {}; let imgLoaded = 0;
+for (const [k, src] of Object.entries(FILES)) { const im = new Image(); im.onload = () => imgLoaded++; im.src = src; IMG[k] = im; }
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+let W = 0, H = 0, DPR = 1, SF = 1, OX = 0, OY = 0;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  SF = Math.max(W / 1024, H / 1536); OX = (W - 1024 * SF) / 2; OY = (H - 1536 * SF) / 2;
+}
+window.addEventListener("resize", resize);
+
+function pathLen(pts){let L=0;for(let i=1;i<pts.length;i++)L+=Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]);return L;}
+const TOTAL = pathLen(PATH);
+function pathPoint(d){
+  for(let i=1;i<PATH.length;i++){
+    const seg=Math.hypot(PATH[i][0]-PATH[i-1][0],PATH[i][1]-PATH[i-1][1]);
+    if(d<=seg){const k=d/seg;return [PATH[i-1][0]+(PATH[i][0]-PATH[i-1][0])*k, PATH[i-1][1]+(PATH[i][1]-PATH[i-1][1])*k];}
+    d-=seg;
+  }
+  return PATH[PATH.length-1];
+}
+
+const visuals = {
+  travelers: [],   // {d, to, target, exit, wob}
+  exits: [],       // времена выходов для измеренной скорости
+  draws: 0,        // счётчик draw-вызовов (бюджет perf)
+  emitMove(i, n) {
+    for (let j = 0; j < n; j++) this.travelers.push({ d: ST_D[i] + 8, to: ST_D[i + 1] - 30, target: i + 1, exit: false, wob: Math.random() * 6.28 });
+  },
+  emitExit(i, n) {
+    for (let j = 0; j < n; j++) this.travelers.push({ d: ST_D[i] + 8, to: TOTAL - 6, target: -1, exit: true, wob: Math.random() * 6.28 });
+    this.exits.push(Date.now());
+  },
+  update(dt) {
+    for (const tr of this.travelers) tr.d += CONFIG.beltSpeed * dt;
+    this.travelers = this.travelers.filter(tr => tr.d < tr.to);
+    const cut = Date.now() - 30000;
+    while (this.exits.length && this.exits[0] < cut) this.exits.shift();
+  },
+  inflight(i) { let n = 0; for (const tr of this.travelers) if (!tr.exit && tr.target === i) n++; return n; },
+  rate() { return this.exits.length / 30; },
+  reset() { this.travelers = []; this.exits = []; },
+};
+
+function drawSprite(img, spr, cx, bottomY, w) {
+  const k = w / spr.w;
+  ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, cx - w / 2, bottomY - spr.h * k, w, spr.h * k);
+  visuals.draws++;
+}
+function drawBox(cx, cy, w) { ctx.drawImage(IMG.box, cx - w / 2, cy - w * 0.78, w, w); visuals.draws++; }
+function badge(x, y, text, dot) {
+  ctx.font = "700 21px -apple-system, sans-serif";
+  const tw = ctx.measureText(text).width;
+  const w = tw + 26 + (dot ? 18 : 0), h = 38;
+  ctx.fillStyle = "rgba(18,24,32,0.85)";
+  roundRectPath(x - w / 2, y - h / 2, w, h, 19); ctx.fill();
+  let tx = x - tw / 2 + (dot ? 9 : 0);
+  if (dot) { ctx.fillStyle = dot; ctx.beginPath(); ctx.arc(x - w / 2 + 17, y, 6, 0, 6.29); ctx.fill(); }
+  ctx.fillStyle = "#fff"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillText(text, tx, y + 1);
+  visuals.draws += 2;
+}
+function roundRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function openCount() { let n = 0; for (let i = 0; i < ST; i++) if (S.stationOpen[i]) n++; return n; }
+function lastOpen() { return openCount() - 1; } // станции открываются префиксом
+function bottleneck() {
+  const k = lastOpen();
+  let bi = 0, bl = Infinity;
+  for (let i = 0; i <= k; i++) if (S.stationLevels[i] < bl) { bl = S.stationLevels[i]; bi = i; }
+  return bi;
+}
+// протолкнуть n посылок через станцию i (симуляция) → следующая очередь или доставка
+function pushThrough(i, n, byHelper) {
+  let moved = 0;
+  while (moved < n && S.queues[i] > 0) {
+    S.queues[i]--;
+    moved++;
+    if (i === lastOpen()) {
+      S.deliveredTotal++;
+      S.balance += CONFIG.payPerPackage;
+      S.totalEarned += CONFIG.payPerPackage;
+      visuals.emitExit(i, 1);
+    } else {
+      S.queues[i + 1]++;
+      visuals.emitMove(i, 1);
+    }
+  }
+  if (byHelper) S.autoPushed += moved; else S.manualPushed += moved;
+  return moved;
+}
+
+let tickTimer = null;
+function tick() {
+  if (document.hidden) return;
+  const dt = CONFIG.tickMs / 1000;
+  const k = lastOpen();
+  const queuedBeforeGeneration = S.queues[0];
+  // генератор спроса → очередь приёмки
+  S.genAcc += demand(k + 1) * dt;
+  while (S.genAcc >= 1) { S.genAcc -= 1; S.queues[0]++; }
+  // Поступления от других станций доступны со следующего тика.
+  const available = S.queues.slice();
+  const generated = available[0] - queuedBeforeGeneration;
+  // каждая открытая станция перекладывает посылки по своей скорости (= уровень пос/с)
+  for (let i = 0; i <= k; i++) {
+    S.staAcc[i] += S.stationLevels[i] * dt;
+    while (S.staAcc[i] >= 1) {
+      S.staAcc[i] -= 1;
+      if (available[i] > 0) available[i] -= pushThrough(i, 1, true);
+    }
+  }
+  // помощник: авто-подталкивание bottleneck
+  if (S.helperOwned) {
+    S.helperAcc += CONFIG.helperRate * dt;
+    const b = bottleneck();
+    // Новые посылки генератора в этом тике доступны только станции.
+    let helperAvailable = available[b] - (b === 0 ? generated : 0);
+    while (S.helperAcc >= 1) {
+      S.helperAcc -= 1;
+      if (helperAvailable > 0) helperAvailable -= pushThrough(b, 1, true);
+    }
+  }
+  updateUI();
+}
+
+function tap() {
+  S.manualTaps++;
+  const b = bottleneck();
+  pushThrough(b, Math.min(S.tapPower, S.queues[b]), false);
+  updateUI();
+}
+
+function buyOpen(i) {
+  const cost = CONFIG.stations[i].openCost;
+  if (S.stationOpen[i] || S.balance < cost) return false;
+  S.balance -= cost;
+  S.stationOpen[i] = true;
+  saveState(); updateUI();
+  return true;
+}
+function buyUpgrade(i) {
+  if (!S.stationOpen[i]) return false;
+  const cost = upCost(i, S.stationLevels[i]);
+  if (S.balance < cost) return false;
+  S.balance -= cost;
+  S.stationLevels[i]++;
+  saveState(); updateUI();
+  return true;
+}
+function buyHelper() {
+  if (S.helperOwned || S.balance < CONFIG.helperCost) return false;
+  S.balance -= CONFIG.helperCost;
+  S.helperOwned = true;
+  saveState(); updateUI();
+  return true;
+}
+function resetAll() {
+  localStorage.removeItem(KEY);
+  localStorage.removeItem("le-save-v1");
+  S = defaultState();
+  visuals.reset();
+  saveState(); updateUI();
+}
+
+/* ================= РЕНДЕР ================= */
+let last = performance.now();
+function frame(now) {
+  if (cv.clientWidth !== W || cv.clientHeight !== H) resize();
+  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  visuals.draws = 0;
+  visuals.update(dt);
+  render(now / 1000);
+  requestAnimationFrame(frame);
+}
+
+function render(t) {
+  ctx.clearRect(0, 0, W, H);
+  if (imgLoaded < Object.keys(FILES).length) return;
+  ctx.save();
+  ctx.translate(OX, OY); ctx.scale(SF, SF);
+  ctx.drawImage(IMG.bg, 0, 0, 1024, 1536, 0, 0, 1024, 1536);
+  visuals.draws++;
+
+  const k = lastOpen();
+  const bn = bottleneck();
+
+  // путешественники (под спрайтами: станции их перекрывают)
+  for (const tr of visuals.travelers) {
+    const p = pathPoint(tr.d);
+    drawBox(p[0], p[1] - 6 + Math.sin(t * 3 + tr.wob) * 1.5, 64);
+  }
+
+  // очереди по станциям (видимые слоты; лишнее — в счётчике)
+  for (let i = 0; i <= k; i++) {
+    const shown = S.queues[i] - visuals.inflight(i);
+    const vis = Math.max(0, Math.min(shown, CONFIG.queueSlotsMax));
+    for (let j = 0; j < vis; j++) {
+      const p = pathPoint(ST_D[i] - 40 - 42 * j);
+      drawBox(p[0], p[1] - 6, 64);
+    }
+    if (shown > vis) {
+      const p = pathPoint(ST_D[i] - 40 - 42 * vis);
+      badge(p[0], p[1] - 52, `+${shown - vis}`, null);
+    }
+  }
+
+  // станции-спрайты + подписи
+  for (let i = 0; i < ST; i++) {
+    const a = ANCHOR[i];
+    const open = S.stationOpen[i];
+    const spr = open ? SPRBOX.machine : SPRBOX.machineOff;
+    drawSprite(open ? IMG.machine : IMG.machineOff, spr, a.x, a.y, a.w);
+    const hgt = spr.h / spr.w * a.w;
+    if (open) {
+      badge(a.x, a.y - hgt - 24, `${i + 1}  ${ST_NAME[i]} · ур.${S.stationLevels[i]} (${S.stationLevels[i]} пос/с)`, i === bn ? "#e34f4f" : "#35c28e");
+      if (i === bn) {
+        const kk = (t % 1.2) / 1.2;
+        ctx.strokeStyle = `rgba(227,79,79,${0.75 * (1 - kk)})`;
+        ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.ellipse(a.x, a.y - hgt / 2, a.w * 0.62 + 14 * kk, hgt * 0.62 + 9 * kk, 0, 0, 6.29); ctx.stroke();
+      }
+    } else {
+      badge(a.x, a.y - hgt - 24, `${i + 1}  ${ST_NAME[i]} 🔒 $${CONFIG.stations[i].openCost}`, "#f5c531");
+    }
+  }
+
+  // рабочий-помощник у bottleneck (покачивание), ноги на полу правее станции
+  const ba = ANCHOR[bn];
+  const wW = 92, wH = wW / SPRBOX.worker.w * SPRBOX.worker.h;
+  ctx.drawImage(IMG.worker, SPRBOX.worker.x, SPRBOX.worker.y, SPRBOX.worker.w, SPRBOX.worker.h,
+    ba.x + ba.w / 2 + 46, ba.y + 22 - wH + Math.sin(t * 2.4) * 3, wW, wH);
+  visuals.draws++;
+
+  ctx.restore();
+}
+
+/* ================= DOM UI ================= */
+const ST_NAME = CONFIG.stations.map(s => s.name);
+const $ = id => document.getElementById(id);
+const cardsEl = $("cards");
+const cardBtn = [];
+(function buildCards() {
+  for (let i = 0; i < ST; i++) {
+    const d = document.createElement("div");
+    d.className = "card";
+    d.innerHTML = `<div class="nm"><span>${i + 1}. ${ST_NAME[i]}</span><span class="q"></span></div>
+      <div class="inf"></div><button></button>`;
+    cardsEl.appendChild(d);
+    cardBtn.push({ root: d, q: d.querySelector(".q"), inf: d.querySelector(".inf"), btn: d.querySelector("button") });
+  }
+  const hd = document.createElement("div");
+  hd.className = "card";
+  hd.innerHTML = `<div class="nm"><span>Помощник</span></div><div class="inf">Авто-подталкивание узкого места</div><button></button>`;
+  cardsEl.appendChild(hd);
+  cardBtn.push({ root: hd, q: null, inf: hd.querySelector(".inf"), btn: hd.querySelector("button"), helper: true });
+})();
+
+function updateUI() {
+  $("balance").textContent = "$" + Math.floor(S.balance);
+  $("stDelivered").textContent = "Доставлено: " + S.deliveredTotal;
+  $("stRate").textContent = visuals.rate().toFixed(1) + " пос/с · тап ×" + S.tapPower + (S.helperOwned ? " · помощник" : "");
+  const bn = bottleneck();
+  for (let i = 0; i < ST; i++) {
+    const c = cardBtn[i];
+    if (!S.stationOpen[i]) {
+      c.root.classList.add("closed");
+      c.q.textContent = "";
+      c.inf.textContent = "Закрыто";
+      c.btn.textContent = "Открыть за $" + CONFIG.stations[i].openCost;
+      c.btn.disabled = S.balance < CONFIG.stations[i].openCost;
+      c.btn.onclick = () => buyOpen(i);
+    } else {
+      c.root.classList.remove("closed");
+      c.q.textContent = "×" + S.queues[i];
+      c.inf.textContent = `Ур. ${S.stationLevels[i]} · ${S.stationLevels[i]} пос/с` + (i === bn ? " · узкое место" : "");
+      const cost = upCost(i, S.stationLevels[i]);
+      c.btn.textContent = "Улучшить за $" + cost;
+      c.btn.disabled = S.balance < cost;
+      c.btn.onclick = () => buyUpgrade(i);
+    }
+  }
+  const h = cardBtn[ST];
+  if (S.helperOwned) { h.inf.textContent = "Нанят · 1 пос/с"; h.btn.textContent = "Работает"; h.btn.disabled = true; }
+  else { h.btn.textContent = "Нанять за $" + CONFIG.helperCost; h.btn.disabled = S.balance < CONFIG.helperCost; h.btn.onclick = buyHelper; }
+}
+
+/* ================= ВВОД ================= */
+cv.addEventListener("pointerdown", (e) => { e.preventDefault(); tap(); });
+
+// Гарда двойного тап-зума (v0.1, BUG-001): pinch не трогаем
+(function doubleTapZoomGuard() {
+  let lastTapAt = 0;
+  document.addEventListener("touchstart", (e) => {
+    const now = Date.now();
+    const isSecondTapOfGesture = now - lastTapAt < 350 && e.touches.length === 1;
+    lastTapAt = now;
+    if (isSecondTapOfGesture) e.preventDefault();
+  }, { passive: false });
+  document.addEventListener("dblclick", (e) => e.preventDefault());
+})();
+
+// Сброс двойным нажатием (2.5 с на подтверждение)
+(function resetGuard() {
+  const btn = $("resetBtn");
+  let armed = false, armTimer = null;
+  btn.addEventListener("click", () => {
+    if (!armed) {
+      armed = true; btn.textContent = "Точно?"; btn.classList.add("armed");
+      armTimer = setTimeout(() => { armed = false; btn.textContent = "Сброс"; btn.classList.remove("armed"); }, 2500);
+    } else {
+      clearTimeout(armTimer); armed = false;
+      btn.textContent = "Сброс"; btn.classList.remove("armed");
+      resetAll();
+    }
+  });
+})();
+
+/* ================= ЗАПУСК ================= */
+resize();
+tickTimer = setInterval(tick, CONFIG.tickMs);
+setInterval(() => { if (!document.hidden) saveState(); }, CONFIG.tapSaveBatchMs);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveState(); });
+window.addEventListener("pagehide", saveState);
+window.addEventListener("beforeunload", saveState);
+updateUI();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
